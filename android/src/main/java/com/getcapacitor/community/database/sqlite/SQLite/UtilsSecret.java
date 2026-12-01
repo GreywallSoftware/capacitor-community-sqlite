@@ -17,6 +17,9 @@ public class UtilsSecret {
     private GlobalSQLite globVar = new GlobalSQLite();
     private UtilsSQLCipher uCipher = new UtilsSQLCipher();
 
+    /** Entry name in the secret store. Upstream's name; must not change. */
+    public static final String SECRET_KEY = "secret";
+
     private static SharedPreferences sharedPreferences;
     private Context context;
 
@@ -116,10 +119,8 @@ public class UtilsSecret {
      */
     public void clearEncryptionSecret() throws Exception {
         try {
-            // test if Encryption secret is already set
-            String savedPassPhrase = getPassphrase();
-            if (savedPassPhrase != null && savedPassPhrase.length() > 0) {
-                // Clear encrypted passphrase in sharedPreferences
+            // Clear without decrypting: an unreadable secret must still be removable.
+            if (hasStoredPassphrase()) {
                 clearPassphrase();
             }
         } catch (Exception e) {
@@ -155,16 +156,32 @@ public class UtilsSecret {
     }
 
     public void setPassphrase(String passphrase) {
-        sharedPreferences.edit().putString("secret", passphrase).apply();
+        storePassphrase(passphrase);
+    }
+
+    /**
+     * Writes the secret with a synchronous commit, not apply: the databases must never be
+     * used with a secret that is not yet on disk.
+     */
+    public void storePassphrase(String passphrase) {
+        boolean ok = sharedPreferences.edit().putString(SECRET_KEY, passphrase).commit();
+        if (!ok) {
+            throw new IllegalStateException("failed to persist the encryption secret");
+        }
+    }
+
+    /** True when a secret is stored, even if it cannot be decrypted. */
+    public static boolean hasStoredPassphrase() {
+        return sharedPreferences.contains(SECRET_KEY);
     }
 
     public static String getPassphrase() {
-        String passphrase = sharedPreferences.getString("secret", "");
+        String passphrase = sharedPreferences.getString(SECRET_KEY, "");
         return passphrase;
     }
 
     public void clearPassphrase() {
-        sharedPreferences.edit().remove("secret").commit();
+        sharedPreferences.edit().remove(SECRET_KEY).commit();
     }
 
     public static Boolean isPassphrase() {

@@ -10,8 +10,6 @@ import android.util.Log;
 import android.widget.Toast;
 import androidx.biometric.BiometricManager;
 import androidx.biometric.BiometricPrompt;
-import androidx.security.crypto.EncryptedSharedPreferences;
-import androidx.security.crypto.MasterKey;
 import com.getcapacitor.JSArray;
 import com.getcapacitor.JSObject;
 import com.getcapacitor.PluginCall;
@@ -21,6 +19,8 @@ import com.getcapacitor.community.database.sqlite.SQLite.GlobalSQLite;
 import com.getcapacitor.community.database.sqlite.SQLite.ImportExportJson.JsonSQLite;
 import com.getcapacitor.community.database.sqlite.SQLite.ImportExportJson.UtilsEncryption;
 import com.getcapacitor.community.database.sqlite.SQLite.ImportExportJson.UtilsJson;
+import com.getcapacitor.community.database.sqlite.SQLite.KeystoreSecretStore;
+import com.getcapacitor.community.database.sqlite.SQLite.LegacySecretReader;
 import com.getcapacitor.community.database.sqlite.SQLite.SqliteConfig;
 import com.getcapacitor.community.database.sqlite.SQLite.UtilsBiometric;
 import com.getcapacitor.community.database.sqlite.SQLite.UtilsDownloadFromHTTP;
@@ -38,10 +38,14 @@ import java.util.Dictionary;
 import java.util.Enumeration;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Hashtable;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import javax.crypto.Cipher;
+import javax.crypto.SecretKey;
+import javax.crypto.spec.GCMParameterSpec;
 import org.json.JSONObject;
 
 public class CapacitorSQLite {
@@ -59,7 +63,6 @@ public class CapacitorSQLite {
     private final UtilsSQLCipher uCipher = new UtilsSQLCipher();
     private UtilsSecret uSecret;
     private SharedPreferences sharedPreferences = null;
-    private MasterKey masterKeyAlias;
     private BiometricManager biometricManager;
     private final Boolean isEncryption;
     private final Boolean biometricAuth;
@@ -88,18 +91,12 @@ public class CapacitorSQLite {
                         @Override
                         public void onSuccess(BiometricPrompt.AuthenticationResult result) {
                             try {
+                                // Same rule as upstream's MasterKey path: require user
+                                // authentication only when the Keystore already holds a key.
                                 KeyStore ks = KeyStore.getInstance("AndroidKeyStore");
                                 ks.load(null);
                                 Enumeration<String> aliases = ks.aliases();
-                                if (aliases.hasMoreElements()) {
-                                    masterKeyAlias = new MasterKey.Builder(context)
-                                        .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
-                                        .setUserAuthenticationRequired(true, VALIDITY_DURATION)
-                                        .build();
-                                } else {
-                                    masterKeyAlias = new MasterKey.Builder(context).setKeyScheme(MasterKey.KeyScheme.AES256_GCM).build();
-                                }
-                                setSharedPreferences();
+                                setSharedPreferences(aliases.hasMoreElements());
                                 notifyBiometricEvent(true, null);
                             } catch (Exception e) {
                                 String input = e.getMessage();
@@ -121,12 +118,10 @@ public class CapacitorSQLite {
                     if (uBiom.checkBiometricIsAvailable()) {
                         uBiom.showBiometricDialog(this.biometricTitle, this.biometricSubTitle);
                     } else {
-                        masterKeyAlias = new MasterKey.Builder(context).setKeyScheme(MasterKey.KeyScheme.AES256_GCM).build();
-                        setSharedPreferences();
+                        setSharedPreferences(false);
                     }
                 } else {
-                    masterKeyAlias = new MasterKey.Builder(context).setKeyScheme(MasterKey.KeyScheme.AES256_GCM).build();
-                    setSharedPreferences();
+                    setSharedPreferences(false);
                 }
             }
         } catch (Exception e) {
@@ -145,19 +140,136 @@ public class CapacitorSQLite {
         NotificationCenter.defaultCenter().postNotification("biometricResults", info);
     }
 
-    private void setSharedPreferences() throws Exception {
+    /** File and Keystore alias written by androidx.security EncryptedSharedPreferences in upstream 8.1.1. */
+    private static final String LEGACY_PREFS_NAME = LegacySecretReader.PREFS_NAME;
+    private static final String LEGACY_MASTER_KEY_ALIAS = LegacySecretReader.MASTER_KEY_ALIAS;
+
+    private void setSharedPreferences(boolean userAuthenticationRequired) throws Exception {
         try {
-            // get instance of the EncryptedSharedPreferences class
-            this.sharedPreferences = EncryptedSharedPreferences.create(
-                context,
-                "sqlite_encrypted_shared_prefs",
-                masterKeyAlias,
-                EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
-                EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM
-            );
+            // AndroidKeyStore-backed store, replacing the deprecated EncryptedSharedPreferences.
+            // On the first launch after the upgrade it is empty, so the previous secret is read
+            // from the legacy file (without security-crypto or Tink), checked against the
+            // existing databases, and carried over unchanged. Only then is the legacy file
+            // deleted. If that fails, nothing is deleted and the app re-seeds the secret from its
+            // own copy of the key with setEncryptionSecret.
+            this.sharedPreferences = new KeystoreSecretStore(context, userAuthenticationRequired, VALIDITY_DURATION);
             this.uSecret = new UtilsSecret(this.context, this.sharedPreferences);
+            migrateLegacySecret();
+            if (UtilsSecret.hasStoredPassphrase()) {
+                deleteLegacySecretStore();
+            }
         } catch (Exception e) {
             throw new Exception(e.getMessage());
+        }
+    }
+
+    /**
+     * Carries the upstream 8.1.1 passphrase over from the EncryptedSharedPreferences file into
+     * the new store, unchanged. Runs only while the new store is empty and the legacy
+     * file has entries. The value is stored only once it is confirmed to be the real secret:
+     * it must open an existing encrypted database, or be the only string in the file when no
+     * encrypted database exists. Never deletes anything and never fails the caller: on any
+     * failure the legacy file stays and the app falls back to re-seeding.
+     */
+    private void migrateLegacySecret() {
+        if (UtilsSecret.hasStoredPassphrase()) {
+            return;
+        }
+        Map<String, ?> entries = context.getSharedPreferences(LEGACY_PREFS_NAME, Context.MODE_PRIVATE).getAll();
+        if (entries.isEmpty()) {
+            return;
+        }
+        try {
+            KeyStore ks = KeyStore.getInstance("AndroidKeyStore");
+            ks.load(null);
+            LegacySecretReader.MasterKeyDecryptor master = blob -> {
+                SecretKey key;
+                try {
+                    key = ks.containsAlias(LEGACY_MASTER_KEY_ALIAS) ? (SecretKey) ks.getKey(LEGACY_MASTER_KEY_ALIAS, null) : null;
+                } catch (Exception e) {
+                    throw new java.security.GeneralSecurityException("legacy master key unavailable", e);
+                }
+                if (key == null || blob.length <= 12) {
+                    throw new java.security.GeneralSecurityException("legacy master key missing");
+                }
+                Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
+                cipher.init(Cipher.DECRYPT_MODE, key, new GCMParameterSpec(128, blob, 0, 12));
+                return cipher.doFinal(blob, 12, blob.length - 12);
+            };
+            List<String> candidates = LegacySecretReader.readStrings(entries, master, value ->
+                android.util.Base64.decode(value, android.util.Base64.DEFAULT)
+            );
+            String secret = chooseLegacySecret(candidates);
+            if (secret == null) {
+                Log.w(TAG, "legacy secret not migrated: no candidate confirmed (" + candidates.size() + " found)");
+                return;
+            }
+            uSecret.storePassphrase(secret);
+            Log.i(TAG, "legacy secret migrated from EncryptedSharedPreferences");
+        } catch (Exception e) {
+            Log.w(TAG, "legacy secret not migrated, the app will re-seed: " + e.getClass().getSimpleName());
+        }
+    }
+
+    /**
+     * The candidate that opens an existing encrypted database. With no encrypted database to
+     * test against, only a lone candidate is accepted. Any ambiguity returns null.
+     */
+    private String chooseLegacySecret(List<String> candidates) {
+        if (candidates.isEmpty()) {
+            return null;
+        }
+        ArrayList<File> encrypted = new ArrayList<>();
+        for (String dbName : uFile.getListOfFiles(context)) {
+            File file = context.getDatabasePath(dbName);
+            if (uCipher.getDatabaseState(context, file, sharedPreferences, globVar) != UNENCRYPTED) {
+                encrypted.add(file);
+            }
+        }
+        if (encrypted.isEmpty()) {
+            return candidates.size() == 1 ? candidates.get(0) : null;
+        }
+        String match = null;
+        for (String candidate : candidates) {
+            int opened = 0;
+            for (File file : encrypted) {
+                if (uCipher.opensWith(file, candidate)) {
+                    opened++;
+                }
+            }
+            if (opened > 0) {
+                if (match != null && !match.equals(candidate)) {
+                    return null;
+                }
+                match = candidate;
+                if (opened < encrypted.size()) {
+                    Log.w(TAG, "legacy secret opens " + opened + " of " + encrypted.size() + " encrypted databases");
+                }
+            }
+        }
+        return match;
+    }
+
+    /**
+     * Removes the EncryptedSharedPreferences file and its master key. Runs only once the new
+     * store holds a secret, so an upgrade that has not re-seeded yet changes nothing. Nothing
+     * else in the app uses that file or alias. Never fails the caller.
+     */
+    private void deleteLegacySecretStore() {
+        try {
+            File legacy = new File(context.getApplicationInfo().dataDir, "shared_prefs/" + LEGACY_PREFS_NAME + ".xml");
+            if (legacy.exists()) {
+                boolean deleted = context.deleteSharedPreferences(LEGACY_PREFS_NAME);
+                Log.i(TAG, "legacy EncryptedSharedPreferences file deleted: " + deleted);
+            }
+            KeyStore ks = KeyStore.getInstance("AndroidKeyStore");
+            ks.load(null);
+            if (ks.containsAlias(LEGACY_MASTER_KEY_ALIAS)) {
+                ks.deleteEntry(LEGACY_MASTER_KEY_ALIAS);
+                Log.i(TAG, "legacy security-crypto master key deleted");
+            }
+        } catch (Exception e) {
+            Log.w(TAG, "legacy secret store cleanup failed: " + e.getClass().getSimpleName());
         }
     }
 
@@ -175,6 +287,8 @@ public class CapacitorSQLite {
         boolean ret = false;
         if (isEncryption) {
             try {
+                // getPassphrase throws SECRET_UNREADABLE / KEYSTORE_UNAVAILABLE when a secret
+                // is stored but cannot be read, so that is never reported as "not stored".
                 String secret = uSecret.getPassphrase();
                 if (secret.length() > 0) ret = true;
                 return ret;
@@ -199,6 +313,7 @@ public class CapacitorSQLite {
                 closeAllConnections();
                 // set encryption secret
                 uSecret.setEncryptionSecret(passphrase);
+                deleteLegacySecretStore();
             } catch (Exception e) {
                 throw new Exception(e.getMessage());
             }

@@ -203,6 +203,29 @@ public class UtilsSQLCipher {
         }
     }
 
+    /**
+     * True when the database opens and reads with this passphrase. Read-only, never modifies
+     * the file. A wrong key fails on the first page read ("file is not a database").
+     */
+    public boolean opensWith(File dbPath, String passphrase) {
+        if (passphrase == null || passphrase.isEmpty() || !dbPath.exists()) {
+            return false;
+        }
+        System.loadLibrary("sqlcipher");
+        SQLiteDatabase db = null;
+        try {
+            db = SQLiteDatabase.openDatabase(dbPath.getAbsolutePath(), passphrase, null, SQLiteDatabase.OPEN_READONLY, null);
+            db.getVersion();
+            return true;
+        } catch (Exception e) {
+            return false;
+        } finally {
+            if (db != null) {
+                db.close();
+            }
+        }
+    }
+
     public void changePassword(Context ctxt, File file, String password, String nwpassword) throws Exception {
         System.loadLibrary("sqlcipher");
 
