@@ -59,7 +59,8 @@
     "test": "echo \"No test specified\"",
     "prepublishOnly": "npm run build && npm run build-electron && npm run docgen",
     "release": "commit-and-tag-version",
-    "ios:spm:install": "swift package resolve"
+    "ios:spm:install": "swift package resolve",
+    "prepare": "npm run build"
   },
   "devDependencies": {
     "@capacitor/android": "^8.0.0",
