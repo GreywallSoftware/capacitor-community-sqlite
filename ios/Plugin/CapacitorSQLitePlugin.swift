@@ -50,6 +50,10 @@ public class CapacitorSQLitePlugin: CAPPlugin, CAPBridgedPlugin {
         CAPPluginMethod(name: "clearEncryptionSecret", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "getFromHTTPRequest", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "checkEncryptionSecret", returnType: CAPPluginReturnPromise),
+        CAPPluginMethod(name: "getEncryptionSecretVersion", returnType: CAPPluginReturnPromise),
+        CAPPluginMethod(name: "generateEncryptionSecret", returnType: CAPPluginReturnPromise),
+        CAPPluginMethod(name: "rotateEncryptionSecret", returnType: CAPPluginReturnPromise),
+        CAPPluginMethod(name: "recoverEncryptionSecret", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "isInConfigEncryption", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "isInConfigBiometricAuth", returnType: CAPPluginReturnPromise),
         CAPPluginMethod(name: "isDatabaseEncrypted", returnType: CAPPluginReturnPromise),
@@ -275,6 +279,61 @@ public class CapacitorSQLitePlugin: CAPPlugin, CAPBridgedPlugin {
                 call: call,
                 message: "CheckEncryptionSecret: \(error)")
             return
+        }
+    }
+
+    // MARK: - Key version, generation and rotation (fork, link #130931)
+
+    private func rejectSecret(_ call: CAPPluginCall, _ label: String, _ error: Error) {
+        if case CapacitorSQLiteError.failed(let message) = error {
+            retHandler.rResult(call: call, message: "\(label): \(message)")
+        } else {
+            retHandler.rResult(call: call, message: "\(label): \(error)")
+        }
+    }
+
+    @objc func getEncryptionSecretVersion(_ call: CAPPluginCall) {
+        do {
+            guard let version = try implementation?.getEncryptionSecretVersion() else {
+                retHandler.rResult(call: call, message: "GetEncryptionSecretVersion: plugin not loaded")
+                return
+            }
+            call.resolve(["version": version.intValue])
+        } catch let error {
+            rejectSecret(call, "GetEncryptionSecretVersion", error)
+        }
+    }
+
+    @objc func generateEncryptionSecret(_ call: CAPPluginCall) {
+        do {
+            try implementation?.generateEncryptionSecret()
+            retHandler.rResult(call: call)
+        } catch let error {
+            rejectSecret(call, "GenerateEncryptionSecret", error)
+        }
+    }
+
+    @objc func rotateEncryptionSecret(_ call: CAPPluginCall) {
+        do {
+            guard let result = try implementation?.rotateEncryptionSecret() else {
+                retHandler.rResult(call: call, message: "RotateEncryptionSecret: plugin not loaded")
+                return
+            }
+            call.resolve(result)
+        } catch let error {
+            rejectSecret(call, "RotateEncryptionSecret", error)
+        }
+    }
+
+    @objc func recoverEncryptionSecret(_ call: CAPPluginCall) {
+        do {
+            guard let result = try implementation?.recoverEncryptionSecret() else {
+                retHandler.rResult(call: call, message: "RecoverEncryptionSecret: plugin not loaded")
+                return
+            }
+            call.resolve(result)
+        } catch let error {
+            rejectSecret(call, "RecoverEncryptionSecret", error)
         }
     }
 

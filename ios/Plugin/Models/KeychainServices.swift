@@ -17,6 +17,8 @@ struct KeychainWrapperError: Error {
         case servicesError
         case itemNotFound
         case unableToConvertToString
+        // errSecInteractionNotAllowed (-25308): the device is locked. Not "no item".
+        case interactionNotAllowed
     }
 
     init(status: OSStatus, type: KeychainErrorType) {
@@ -39,6 +41,14 @@ struct KeychainWrapperError: Error {
 }
 
 class KeychainWrapper {
+    /*
+     * Readable after the first unlock since boot, so background launches (outbox
+     * sync, location) keep working, and never restored to another device from a
+     * backup. Items written before this fork used the default, WhenUnlocked and
+     * migratable; upgradeAccessibility moves them over in place.
+     */
+    static let accessibility = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+
     func storeGenericPasswordFor(
         account: String,
         service: String,
@@ -61,7 +71,8 @@ class KeychainWrapper {
             // 4
             kSecAttrService as String: service,
             // 5
-            kSecValueData as String: passwordData
+            kSecValueData as String: passwordData,
+            kSecAttrAccessible as String: KeychainWrapper.accessibility
         ]
 
         // 1
@@ -100,6 +111,9 @@ class KeychainWrapper {
         guard status != errSecItemNotFound else {
             throw KeychainWrapperError(type: .itemNotFound)
         }
+        guard status != errSecInteractionNotAllowed else {
+            throw KeychainWrapperError(status: status, type: .interactionNotAllowed)
+        }
         guard status == errSecSuccess else {
             throw KeychainWrapperError(status: status, type: .servicesError)
         }
@@ -136,7 +150,8 @@ class KeychainWrapper {
 
         // 2
         let attributes: [String: Any] = [
-            kSecValueData as String: passwordData
+            kSecValueData as String: passwordData,
+            kSecAttrAccessible as String: KeychainWrapper.accessibility
         ]
 
         // 3
@@ -145,6 +160,23 @@ class KeychainWrapper {
             throw KeychainWrapperError(message: "Matching Item Not Found", type: .itemNotFound)
         }
         guard status == errSecSuccess else {
+            throw KeychainWrapperError(status: status, type: .servicesError)
+        }
+    }
+
+    /// Moves an existing item to `accessibility` without touching its value.
+    /// Needs the device unlocked when the item is still WhenUnlocked. Missing item: no-op.
+    func upgradeAccessibility(account: String, service: String) throws {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrAccount as String: account,
+            kSecAttrService as String: service
+        ]
+        let attributes: [String: Any] = [
+            kSecAttrAccessible as String: KeychainWrapper.accessibility
+        ]
+        let status = SecItemUpdate(query as CFDictionary, attributes as CFDictionary)
+        guard status == errSecSuccess || status == errSecItemNotFound else {
             throw KeychainWrapperError(status: status, type: .servicesError)
         }
     }

@@ -42,7 +42,7 @@ class UtilsEncryption {
                                               readonly: false)
 
                     var stmt: String = "ATTACH DATABASE '\(filePath)' "
-                    stmt.append("AS encrypted KEY '\(password)';")
+                    stmt.append("AS encrypted KEY '\(UtilsSQLCipher.sqlQuoted(password))';")
                     stmt.append("SELECT sqlcipher_export('encrypted');")
                     stmt.append("DETACH DATABASE encrypted;")
                     if sqlite3_exec(oDB, stmt, nil, nil, nil) ==
@@ -114,7 +114,7 @@ class UtilsEncryption {
                                               password: "",
                                               readonly: false)
 
-                    var stmt: String = "PRAGMA key = '\(password)';"
+                    var stmt: String = "PRAGMA key = '\(UtilsSQLCipher.sqlQuoted(password))';"
                     stmt.append("ATTACH DATABASE '\(filePath)' ")
                     stmt.append("AS plaintext KEY '';")
                     stmt.append("SELECT sqlcipher_export('plaintext');")

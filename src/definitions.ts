@@ -84,8 +84,10 @@ export interface CapacitorSQLitePlugin {
   /**
    * How the stored secret was made: 0 = none, 1 = seeded by the caller,
    * 2 = random, generated natively. Rejects with a message starting
-   * "SECRET_UNREADABLE" when a secret is stored but cannot be decrypted.
-   * Android only in this fork release.
+   * "SECRET_UNREADABLE" when a secret is stored but cannot be decrypted, and
+   * on iOS with "KEYCHAIN_LOCKED" while the device is locked or "KEYCHAIN_ERROR"
+   * on any other Keychain failure (neither means "no secret": retry).
+   * Android and iOS in this fork release (not web or Electron).
    *
    * @return Promise<capVersionResult>
    */
@@ -94,7 +96,7 @@ export interface CapacitorSQLitePlugin {
    * Store a new random secret (32 bytes, 64 hex characters) generated
    * natively. It never reaches JavaScript. Rejects when a secret is already
    * stored or an encrypted database exists.
-   * Android only in this fork release.
+   * Android and iOS in this fork release (not web or Electron).
    *
    * @return Promise<void>
    */
@@ -103,7 +105,7 @@ export interface CapacitorSQLitePlugin {
    * Replace the secret with a new random one and rekey every database
    * encrypted with the current secret. Closes all connections first.
    * Crash-safe with recoverEncryptionSecret.
-   * Android only in this fork release.
+   * Android and iOS in this fork release (not web or Electron).
    *
    * @return Promise<capRotateSecretResult>
    */
@@ -111,7 +113,7 @@ export interface CapacitorSQLitePlugin {
   /**
    * Finish or discard a rotation interrupted by a crash. Call on every
    * launch before opening a connection. Closes all connections first.
-   * Android only in this fork release.
+   * Android and iOS in this fork release (not web or Electron).
    *
    * @return Promise<capRecoverSecretResult>
    */

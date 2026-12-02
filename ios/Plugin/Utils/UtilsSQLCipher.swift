@@ -172,7 +172,7 @@ class UtilsSQLCipher {
 
             if password.count > 0 {
                 let keyStatementString = """
-                PRAGMA key = '\(password)';
+                PRAGMA key = '\(sqlQuoted(password))';
                 """
                 if sqlite3_exec(mDB, keyStatementString, nil, nil, nil)
                     != SQLITE_OK {
@@ -192,6 +192,32 @@ class UtilsSQLCipher {
             let message: String = "open_v2 failed"
             throw UtilsSQLCipherError
             .openOrCreateDatabase(message: message)
+        }
+    }
+
+    // MARK: - sqlQuoted
+
+    /// Doubles single quotes for a quoted SQL literal (upstream #703). A secret
+    /// containing a quote previously broke the PRAGMA, so it could never have
+    /// keyed a database: escaping changes no existing key.
+    class func sqlQuoted(_ value: String) -> String {
+        return value.replacingOccurrences(of: "'", with: "''")
+    }
+
+    // MARK: - opensWith
+
+    /// True when the file opens (read-only) with this secret. Empty secret: false.
+    class func opensWith(dbPath: String, password: String) -> Bool {
+        if password.isEmpty {
+            return false
+        }
+        do {
+            let oDb: OpaquePointer? = try openOrCreateDatabase(
+                filename: dbPath, password: password, readonly: true)
+            try close(oDB: oDb)
+            return true
+        } catch {
+            return false
         }
     }
 
@@ -219,7 +245,7 @@ class UtilsSQLCipher {
                                      readonly: false)
             // change password
             let keyStatementString = """
-            PRAGMA rekey = '\(newpassword)';
+            PRAGMA rekey = '\(sqlQuoted(newpassword))';
             """
             let returnCode: Int32 = sqlite3_exec(
                 oDB, keyStatementString, nil, nil, nil)

@@ -16,9 +16,23 @@ enum UtilsSecretError: Error {
     case changeEncryptionSecret(message: String)
     case clearEncryptionSecret(message: String)
     case checkEncryptionSecret(message: String)
+    // The Keychain answered errSecInteractionNotAllowed: the device is locked.
+    // The message starts with KEYCHAIN_LOCKED so callers never read it as "no secret".
+    case keychainLocked(message: String)
 }
 
 let oldAccount: String = "CapacitorSQLitePlugin"
+let secretService: String = "unlockSecret"
+
+/*
+ * Key version, as on Android: 0 = no secret, 1 = supplied by the caller
+ * (setEncryptionSecret, or any secret stored before this fork), 2 = random,
+ * generated natively. Stored as its own Keychain item next to the secret so it
+ * survives exactly as long as the secret does (app deletion included).
+ */
+let secretVersionNone: Int = 0
+let secretVersionSeeded: Int = 1
+let secretVersionRandom: Int = 2
 
 class UtilsSecret {
 
@@ -26,7 +40,7 @@ class UtilsSecret {
 
     class func isPassphrase(account: String) throws -> Bool {
 
-        if !getPassphrase(account: account).isEmpty {
+        if !(try readPassphrase(account: account)).isEmpty {
             return true
         }
         if !getPassphrase(account: oldAccount).isEmpty {
@@ -51,6 +65,94 @@ class UtilsSecret {
             return password
         }
         return ""
+    }
+
+    // MARK: - ReadPassphrase
+
+    /// Like getPassphrase, but a locked device throws keychainLocked instead of
+    /// reading as "" (no secret). Missing item: "".
+    class func readPassphrase(account: String) throws -> String {
+        let kcw = KeychainWrapper()
+        do {
+            return try kcw.getGenericPasswordFor(account: account, service: secretService)
+        } catch let error as KeychainWrapperError {
+            switch error.type {
+            case .itemNotFound:
+                return ""
+            case .interactionNotAllowed:
+                throw UtilsSecretError.keychainLocked(
+                    message: "KEYCHAIN_LOCKED: \(error.message ?? "device locked")")
+            default:
+                // Not proof the secret is gone: callers must retry, never delete data.
+                throw UtilsSecretError.setPassphrase(
+                    message: "KEYCHAIN_ERROR: \(error.message ?? "keychain error")")
+            }
+        }
+    }
+
+    // MARK: - Version and pending secret
+
+    class func versionAccount(_ account: String) -> String {
+        return "\(account)_version"
+    }
+
+    class func pendingAccount(_ account: String) -> String {
+        return "\(account)_pending"
+    }
+
+    /// 0 none, 1 seeded (also every secret stored before this fork), 2 random.
+    class func getSecretVersion(account: String) throws -> Int {
+        if try readPassphrase(account: account).isEmpty {
+            return secretVersionNone
+        }
+        let stored = try readPassphrase(account: versionAccount(account))
+        return stored == String(secretVersionRandom) ? secretVersionRandom : secretVersionSeeded
+    }
+
+    class func setSecretVersion(account: String, version: Int) throws {
+        if version == secretVersionRandom {
+            try setPassphrase(account: versionAccount(account),
+                              passphrase: String(secretVersionRandom))
+        } else {
+            // An absent version item reads as seeded, as for pre-fork secrets.
+            try setPassphrase(account: versionAccount(account), passphrase: "")
+        }
+    }
+
+    class func getPendingPassphrase(account: String) throws -> String {
+        return try readPassphrase(account: pendingAccount(account))
+    }
+
+    class func setPendingPassphrase(account: String, passphrase: String) throws {
+        try setPassphrase(account: pendingAccount(account), passphrase: passphrase)
+    }
+
+    /// Order matters for recovery: secret, then version, then the pending item.
+    /// A crash between any two leaves the pending item, and recovery promotes again.
+    class func promotePendingPassphrase(account: String) throws {
+        let pending = try getPendingPassphrase(account: account)
+        if pending.isEmpty {
+            return
+        }
+        try setPassphrase(account: account, passphrase: pending)
+        try setSecretVersion(account: account, version: secretVersionRandom)
+        try setPassphrase(account: pendingAccount(account), passphrase: "")
+    }
+
+    /// 32 bytes from SecRandomCopyBytes as 64 hex characters. Never leaves native code.
+    class func generateHexSecret() throws -> String {
+        var bytes = [UInt8](repeating: 0, count: 32)
+        let status = SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes)
+        guard status == errSecSuccess else {
+            throw UtilsSecretError.setPassphrase(message: "SecRandomCopyBytes failed: \(status)")
+        }
+        return bytes.map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// Best effort: moves a pre-fork secret item to AfterFirstUnlockThisDeviceOnly.
+    class func upgradeAccessibility(account: String) {
+        let kcw = KeychainWrapper()
+        try? kcw.upgradeAccessibility(account: account, service: secretService)
     }
 
     // MARK: - SetPassphrase
@@ -121,6 +223,7 @@ class UtilsSecret {
                 throw UtilsSecretError.setEncryptionSecret(message: msg)
             }
             try setPassphrase(account: account, passphrase: passphrase)
+            try setSecretVersion(account: account, version: secretVersionSeeded)
 
             // get the list of databases
             let databaseURL: URL = try UtilsFile.getDatabasesUrl().absoluteURL
@@ -234,6 +337,7 @@ class UtilsSecret {
 
             // store encrypted passphrase
             try setPassphrase(account: account, passphrase: passphrase)
+            try setSecretVersion(account: account, version: secretVersionSeeded)
 
         } catch UtilsSecretError.setPassphrase(let message) {
             throw UtilsSecretError.setEncryptionSecret(message: message)
@@ -255,6 +359,9 @@ class UtilsSecret {
             if !getPassphrase(account: account).isEmpty {
                 try setPassphrase(account: account, passphrase: "")
             }
+            // Version and pending items go with the secret.
+            try setPassphrase(account: versionAccount(account), passphrase: "")
+            try setPassphrase(account: pendingAccount(account), passphrase: "")
 
         } catch UtilsSecretError.setPassphrase(let message) {
             throw UtilsSecretError.clearEncryptionSecret(message: message)

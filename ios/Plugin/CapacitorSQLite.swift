@@ -129,6 +129,11 @@ enum CapacitorSQLiteError: Error {
             }
         } catch UtilsSecretError.prefixPassphrase(let message) {
             throw CapacitorSQLiteError.failed(message: message)
+        } catch UtilsSecretError.keychainLocked(let message) {
+            // Locked is not "no secret": seeding now would fail or replace the key.
+            throw CapacitorSQLiteError.failed(message: message)
+        } catch UtilsSecretError.setPassphrase(let message) {
+            throw CapacitorSQLiteError.failed(message: message)
         }
     }
 
@@ -267,6 +272,166 @@ enum CapacitorSQLiteError: Error {
             throw CapacitorSQLiteError.failed(message: message)
         } catch let error {
             throw CapacitorSQLiteError.failed(message: "\(error)")
+        }
+    }
+
+    // MARK: - Key version, generation and rotation (fork, link #130931)
+
+    private func requireEncryption() throws {
+        guard isInit else {
+            throw CapacitorSQLiteError.failed(message: initMessage)
+        }
+        guard isEncryption else {
+            throw CapacitorSQLiteError.failed(message: "No Encryption set in capacitor.config")
+        }
+    }
+
+    /// Paths of the .db files in databaseLocation, as the other secret methods list them.
+    private func databaseFilePaths() throws -> [String] {
+        let databaseURL: URL = try UtilsFile
+            .getFolderURL(folderPath: databaseLocation).absoluteURL
+        var isDir = ObjCBool(true)
+        guard FileManager.default.fileExists(atPath: databaseURL.relativePath,
+                                             isDirectory: &isDir) && isDir.boolValue else {
+            return []
+        }
+        let dbList: [String] = try UtilsFile
+            .getFileList(path: databaseURL.relativePath, ext: ".db")
+        return try dbList.map {
+            try UtilsFile.getFilePath(databaseLocation: databaseLocation, fileName: $0)
+        }
+    }
+
+    private func secretFailure(_ error: Error) -> CapacitorSQLiteError {
+        switch error {
+        case UtilsSecretError.keychainLocked(let message),
+             UtilsSecretError.setPassphrase(let message):
+            return CapacitorSQLiteError.failed(message: message)
+        case CapacitorSQLiteError.failed(let message):
+            return CapacitorSQLiteError.failed(message: message)
+        default:
+            return CapacitorSQLiteError.failed(message: "\(error)")
+        }
+    }
+
+    /// 0 none, 1 seeded, 2 random. Rejects with KEYCHAIN_LOCKED while the device
+    /// is locked. Also moves a pre-fork secret item to ThisDeviceOnly (best effort).
+    @objc public func getEncryptionSecretVersion() throws -> NSNumber {
+        try requireEncryption()
+        do {
+            let version = try UtilsSecret.getSecretVersion(account: account)
+            if version != secretVersionNone {
+                UtilsSecret.upgradeAccessibility(account: account)
+            }
+            return NSNumber(value: version)
+        } catch let error {
+            throw secretFailure(error)
+        }
+    }
+
+    /// Stores a new random secret as version 2. Refuses when a secret is stored or
+    /// an encrypted database exists, since no generated key could open it.
+    @objc public func generateEncryptionSecret() throws {
+        try requireEncryption()
+        do {
+            try closeAllConnections()
+            if !(try UtilsSecret.readPassphrase(account: account)).isEmpty {
+                throw CapacitorSQLiteError.failed(message: "a passphrase has already been set")
+            }
+            for path in try databaseFilePaths() {
+                do {
+                    try UtilsSQLCipher.openDBNoPassword(dBPath: path)
+                } catch {
+                    let name = (path as NSString).lastPathComponent
+                    throw CapacitorSQLiteError.failed(
+                        message: "encrypted database \(name) exists: seed its key or delete it first")
+                }
+            }
+            try UtilsSecret.setPassphrase(account: account,
+                                          passphrase: try UtilsSecret.generateHexSecret())
+            try UtilsSecret.setSecretVersion(account: account, version: secretVersionRandom)
+        } catch let error {
+            throw secretFailure(error)
+        }
+    }
+
+    /// Replaces the secret with a new random one (version 2) and rekeys every
+    /// database the current secret opens. Crash-safe: the new secret is stored as
+    /// pending before the first rekey and promoted after the last; see
+    /// recoverEncryptionSecret. Databases the current secret cannot open are left
+    /// as they are and reported in "skipped".
+    @objc public func rotateEncryptionSecret() throws -> [String: Any] {
+        try requireEncryption()
+        do {
+            try closeAllConnections()
+            let current = try UtilsSecret.readPassphrase(account: account)
+            if current.isEmpty {
+                throw CapacitorSQLiteError.failed(message: "Encryption secret has not been set")
+            }
+            if !(try UtilsSecret.getPendingPassphrase(account: account)).isEmpty {
+                throw CapacitorSQLiteError.failed(
+                    message: "a rotation is pending: call recoverEncryptionSecret first")
+            }
+            let next = try UtilsSecret.generateHexSecret()
+            try UtilsSecret.setPendingPassphrase(account: account, passphrase: next)
+
+            var rekeyed: [String] = []
+            var skipped: [String] = []
+            for path in try databaseFilePaths() {
+                let name = (path as NSString).lastPathComponent
+                if UtilsSQLCipher.opensWith(dbPath: path, password: current) {
+                    try UtilsSQLCipher.changePassword(filename: path, password: current,
+                                                      newpassword: next)
+                    rekeyed.append(name)
+                } else {
+                    skipped.append(name)
+                }
+            }
+            try UtilsSecret.promotePendingPassphrase(account: account)
+            return ["rekeyed": rekeyed, "skipped": skipped]
+        } catch let error {
+            throw secretFailure(error)
+        }
+    }
+
+    /// Finishes a rotation interrupted between its first rekey and the promote.
+    /// Per database: already on pending, kept; still on current, rekeyed to
+    /// pending. If none opens with pending, nothing was rekeyed: pending is
+    /// discarded and the current secret kept. Safe to call on every launch.
+    @objc public func recoverEncryptionSecret() throws -> [String: Any] {
+        try requireEncryption()
+        do {
+            try closeAllConnections()
+            let pending = try UtilsSecret.getPendingPassphrase(account: account)
+            if pending.isEmpty {
+                return ["recovered": false, "discarded": false, "skipped": [String]()]
+            }
+            let current = try UtilsSecret.readPassphrase(account: account)
+            var onPending = 0
+            var onCurrent: [String] = []
+            var skipped: [String] = []
+            for path in try databaseFilePaths() {
+                if UtilsSQLCipher.opensWith(dbPath: path, password: pending) {
+                    onPending += 1
+                } else if UtilsSQLCipher.opensWith(dbPath: path, password: current) {
+                    onCurrent.append(path)
+                } else {
+                    skipped.append((path as NSString).lastPathComponent)
+                }
+            }
+            if onPending == 0 {
+                try UtilsSecret.setPassphrase(account: UtilsSecret.pendingAccount(account),
+                                              passphrase: "")
+                return ["recovered": false, "discarded": true, "skipped": skipped]
+            }
+            for path in onCurrent {
+                try UtilsSQLCipher.changePassword(filename: path, password: current,
+                                                  newpassword: pending)
+            }
+            try UtilsSecret.promotePendingPassphrase(account: account)
+            return ["recovered": true, "discarded": false, "skipped": skipped]
+        } catch let error {
+            throw secretFailure(error)
         }
     }
 
