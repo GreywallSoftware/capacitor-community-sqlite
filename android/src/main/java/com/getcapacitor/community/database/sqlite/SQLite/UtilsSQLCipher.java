@@ -232,11 +232,16 @@ public class UtilsSQLCipher {
         if (file.exists()) {
             SQLiteDatabase db = SQLiteDatabase.openDatabase(file.getAbsolutePath(), password, null, SQLiteDatabase.OPEN_READWRITE, null);
 
-            if (!db.isOpen()) {
-                throw new Exception("database " + file.getAbsolutePath() + " open failed");
+            try {
+                if (!db.isOpen()) {
+                    throw new Exception("database " + file.getAbsolutePath() + " open failed");
+                }
+                db.changePassword(nwpassword);
+            } finally {
+                // Closed on failure too, so a failed rekey never leaves a handle open
+                // under a recovery that reopens the same file.
+                db.close();
             }
-            db.changePassword(nwpassword);
-            db.close();
         } else {
             throw new FileNotFoundException(file.getAbsolutePath() + " not found");
         }

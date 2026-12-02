@@ -9,6 +9,7 @@ import android.content.Context;
 import android.content.SharedPreferences;
 import android.text.TextUtils;
 import java.io.File;
+import java.security.SecureRandom;
 
 public class UtilsSecret {
 
@@ -17,8 +18,20 @@ public class UtilsSecret {
     private GlobalSQLite globVar = new GlobalSQLite();
     private UtilsSQLCipher uCipher = new UtilsSQLCipher();
 
-    /** Entry name in the secret store. Upstream's name; must not change. */
+    /** Entry names in the secret store. "secret" is upstream's and must not change. */
     public static final String SECRET_KEY = "secret";
+    public static final String PENDING_SECRET_KEY = "pending_secret";
+    public static final String SECRET_VERSION_KEY = "secret_version";
+
+    /** No secret stored. */
+    public static final int VERSION_NONE = 0;
+    /** A caller-supplied passphrase (setEncryptionSecret / changeEncryptionSecret). */
+    public static final int VERSION_SEEDED = 1;
+    /** A random secret generated natively (generateEncryptionSecret / rotateEncryptionSecret). */
+    public static final int VERSION_RANDOM = 2;
+
+    private static final int RANDOM_SECRET_BYTES = 32;
+    private static final char[] HEX = "0123456789abcdef".toCharArray();
 
     private static SharedPreferences sharedPreferences;
     private Context context;
@@ -34,6 +47,16 @@ public class UtilsSecret {
      * @throws Exception
      */
     public void setEncryptionSecret(String passphrase) throws Exception {
+        setEncryptionSecret(passphrase, VERSION_SEEDED);
+    }
+
+    /**
+     * SetEncryptionSecret, recording how the secret was made.
+     * @param passphrase
+     * @param version VERSION_SEEDED or VERSION_RANDOM
+     * @throws Exception
+     */
+    public void setEncryptionSecret(String passphrase, int version) throws Exception {
         try {
             if (TextUtils.isEmpty(passphrase)) {
                 String msg = "passphrase must not be empty";
@@ -45,7 +68,7 @@ public class UtilsSecret {
                 throw new Exception("a passphrase has already been set ");
             }
             // Store encrypted passphrase in sharedPreferences
-            setPassphrase(passphrase);
+            storePassphrase(passphrase, version);
 
             // Get the list of databases
             String[] dbList = uFile.getListOfFiles(context);
@@ -106,7 +129,7 @@ public class UtilsSecret {
                     }
                 }
                 // Store the new encrypted passphrase in sharedPreferences
-                setPassphrase(passphrase);
+                storePassphrase(passphrase, VERSION_SEEDED);
             }
         } catch (Exception e) {
             throw new Exception(e.getMessage());
@@ -119,8 +142,9 @@ public class UtilsSecret {
      */
     public void clearEncryptionSecret() throws Exception {
         try {
-            // Clear without decrypting: an unreadable secret must still be removable.
-            if (hasStoredPassphrase()) {
+            // Clear without decrypting: an unreadable secret must still be removable,
+            // or the unrecoverable state could never be reset.
+            if (hasStoredPassphrase() || sharedPreferences.contains(PENDING_SECRET_KEY)) {
                 clearPassphrase();
             }
         } catch (Exception e) {
@@ -156,23 +180,80 @@ public class UtilsSecret {
     }
 
     public void setPassphrase(String passphrase) {
-        storePassphrase(passphrase);
+        storePassphrase(passphrase, VERSION_SEEDED);
     }
 
     /**
-     * Writes the secret with a synchronous commit, not apply: the databases must never be
-     * used with a secret that is not yet on disk.
+     * Writes the secret and its version in one synchronous commit. commit, not apply:
+     * a rekey must never run against a secret that is not yet on disk.
      */
-    public void storePassphrase(String passphrase) {
-        boolean ok = sharedPreferences.edit().putString(SECRET_KEY, passphrase).commit();
+    public void storePassphrase(String passphrase, int version) {
+        boolean ok = sharedPreferences.edit().putString(SECRET_KEY, passphrase).putInt(SECRET_VERSION_KEY, version).commit();
         if (!ok) {
             throw new IllegalStateException("failed to persist the encryption secret");
         }
     }
 
+    /** VERSION_NONE when no secret is stored; a secret stored before versions existed is VERSION_SEEDED. */
+    public static int getSecretVersion() {
+        if (!sharedPreferences.contains(SECRET_KEY)) {
+            return VERSION_NONE;
+        }
+        return sharedPreferences.getInt(SECRET_VERSION_KEY, VERSION_SEEDED);
+    }
+
     /** True when a secret is stored, even if it cannot be decrypted. */
     public static boolean hasStoredPassphrase() {
         return sharedPreferences.contains(SECRET_KEY);
+    }
+
+    public String getPendingPassphrase() {
+        return sharedPreferences.getString(PENDING_SECRET_KEY, "");
+    }
+
+    public void setPendingPassphrase(String passphrase) {
+        boolean ok = sharedPreferences.edit().putString(PENDING_SECRET_KEY, passphrase).commit();
+        if (!ok) {
+            throw new IllegalStateException("failed to persist the pending encryption secret");
+        }
+    }
+
+    public void clearPendingPassphrase() {
+        sharedPreferences.edit().remove(PENDING_SECRET_KEY).commit();
+    }
+
+    /**
+     * Makes the pending secret current: one commit writes the new secret and version and drops
+     * pending, so a crash leaves either the old state (recoverable) or the new one.
+     */
+    public void promotePendingPassphrase() {
+        String pending = getPendingPassphrase();
+        if (pending.isEmpty()) {
+            throw new IllegalStateException("no pending encryption secret to promote");
+        }
+        boolean ok = sharedPreferences
+            .edit()
+            .putString(SECRET_KEY, pending)
+            .putInt(SECRET_VERSION_KEY, VERSION_RANDOM)
+            .remove(PENDING_SECRET_KEY)
+            .commit();
+        if (!ok) {
+            throw new IllegalStateException("failed to promote the pending encryption secret");
+        }
+    }
+
+    /** 32 random bytes as 64 lowercase hex characters (never contains a quote). */
+    public static String generateHexSecret() {
+        byte[] bytes = new byte[RANDOM_SECRET_BYTES];
+        new SecureRandom().nextBytes(bytes);
+        char[] out = new char[bytes.length * 2];
+        for (int i = 0; i < bytes.length; i++) {
+            int v = bytes[i] & 0xff;
+            out[i * 2] = HEX[v >>> 4];
+            out[i * 2 + 1] = HEX[v & 0x0f];
+        }
+        java.util.Arrays.fill(bytes, (byte) 0);
+        return new String(out);
     }
 
     public static String getPassphrase() {
@@ -181,7 +262,7 @@ public class UtilsSecret {
     }
 
     public void clearPassphrase() {
-        sharedPreferences.edit().remove(SECRET_KEY).commit();
+        sharedPreferences.edit().remove(SECRET_KEY).remove(PENDING_SECRET_KEY).remove(SECRET_VERSION_KEY).commit();
     }
 
     public static Boolean isPassphrase() {

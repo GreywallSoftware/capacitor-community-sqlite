@@ -81,6 +81,41 @@ export interface CapacitorSQLitePlugin {
    */
 
   checkEncryptionSecret(options: capSetSecretOptions): Promise<capSQLiteResult>;
+  /**
+   * How the stored secret was made: 0 = none, 1 = seeded by the caller,
+   * 2 = random, generated natively. Rejects with a message starting
+   * "SECRET_UNREADABLE" when a secret is stored but cannot be decrypted.
+   * Android only in this fork release.
+   *
+   * @return Promise<capVersionResult>
+   */
+  getEncryptionSecretVersion(): Promise<capVersionResult>;
+  /**
+   * Store a new random secret (32 bytes, 64 hex characters) generated
+   * natively. It never reaches JavaScript. Rejects when a secret is already
+   * stored or an encrypted database exists.
+   * Android only in this fork release.
+   *
+   * @return Promise<void>
+   */
+  generateEncryptionSecret(): Promise<void>;
+  /**
+   * Replace the secret with a new random one and rekey every database
+   * encrypted with the current secret. Closes all connections first.
+   * Crash-safe with recoverEncryptionSecret.
+   * Android only in this fork release.
+   *
+   * @return Promise<capRotateSecretResult>
+   */
+  rotateEncryptionSecret(): Promise<capRotateSecretResult>;
+  /**
+   * Finish or discard a rotation interrupted by a crash. Call on every
+   * launch before opening a connection. Closes all connections first.
+   * Android only in this fork release.
+   *
+   * @return Promise<capRecoverSecretResult>
+   */
+  recoverEncryptionSecret(): Promise<capRecoverSecretResult>;
 
   /**
    * create a database connection
@@ -832,6 +867,30 @@ export interface capVersionResult {
    * Number returned
    */
   version?: number;
+}
+export interface capRotateSecretResult {
+  /**
+   * database files rekeyed to the new secret
+   */
+  rekeyed: string[];
+  /**
+   * database files the current secret could not open, left as they were
+   */
+  skipped: string[];
+}
+export interface capRecoverSecretResult {
+  /**
+   * true when an interrupted rotation was completed
+   */
+  recovered: boolean;
+  /**
+   * true when an unused pending secret was discarded
+   */
+  discarded: boolean;
+  /**
+   * database files neither secret could open, left as they were
+   */
+  skipped: string[];
 }
 export interface capSQLiteResult {
   /**

@@ -208,6 +208,88 @@ public class CapacitorSQLitePlugin extends Plugin {
         }
     }
 
+    /**
+     * getEncryptionSecretVersion
+     * 0 = none, 1 = seeded by the caller, 2 = random, generated natively
+     *
+     * @param call PluginCall
+     */
+    @PluginMethod
+    public void getEncryptionSecretVersion(PluginCall call) {
+        if (implementation != null) {
+            try {
+                Integer res = implementation.getEncryptionSecretVersion();
+                rHandler.retVersion(call, res, null);
+            } catch (Exception e) {
+                String msg = "GetEncryptionSecretVersion: " + e.getMessage();
+                rHandler.retVersion(call, null, msg);
+            }
+        } else {
+            rHandler.retVersion(call, null, loadMessage);
+        }
+    }
+
+    /**
+     * generateEncryptionSecret
+     * store a new random secret generated natively
+     *
+     * @param call PluginCall
+     */
+    @PluginMethod
+    public void generateEncryptionSecret(PluginCall call) {
+        if (implementation != null) {
+            try {
+                implementation.generateEncryptionSecret();
+                rHandler.retResult(call, null, null);
+            } catch (Exception e) {
+                String msg = "GenerateEncryptionSecret: " + e.getMessage();
+                rHandler.retResult(call, null, msg);
+            }
+        } else {
+            rHandler.retResult(call, null, loadMessage);
+        }
+    }
+
+    /**
+     * rotateEncryptionSecret
+     * replace the secret with a new random one and rekey every database
+     *
+     * @param call PluginCall
+     */
+    @PluginMethod
+    public void rotateEncryptionSecret(PluginCall call) {
+        if (implementation != null) {
+            try {
+                call.resolve(implementation.rotateEncryptionSecret());
+            } catch (Exception e) {
+                String msg = "RotateEncryptionSecret: " + e.getMessage();
+                rHandler.retResult(call, null, msg);
+            }
+        } else {
+            rHandler.retResult(call, null, loadMessage);
+        }
+    }
+
+    /**
+     * recoverEncryptionSecret
+     * finish or discard a rotation interrupted by a crash
+     *
+     * @param call PluginCall
+     */
+    @PluginMethod
+    public void recoverEncryptionSecret(PluginCall call) {
+        if (implementation != null) {
+            try {
+                call.resolve(implementation.recoverEncryptionSecret());
+            } catch (Exception e) {
+                String msg = "RecoverEncryptionSecret: " + e.getMessage();
+                rHandler.retResult(call, null, msg);
+            }
+        } else {
+            rHandler.retResult(call, null, loadMessage);
+        }
+    }
+
     @PluginMethod
     public void getNCDatabasePath(PluginCall call) {
         String folderPath;

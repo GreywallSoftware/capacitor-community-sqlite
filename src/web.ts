@@ -24,6 +24,8 @@ import type {
   capSQLitePathOptions,
   capSQLiteQueryOptions,
   capSQLiteResult,
+  capRotateSecretResult,
+  capRecoverSecretResult,
   capSQLiteRunOptions,
   capSQLiteSetOptions,
   capSQLiteSyncDate,
@@ -543,6 +545,22 @@ export class CapacitorSQLiteWeb extends WebPlugin implements CapacitorSQLitePlug
 
   async checkEncryptionSecret(options: capSetSecretOptions): Promise<capSQLiteResult> {
     console.log('checkEncryptionPassPhrase', options);
+    throw this.unimplemented('Not implemented on web.');
+  }
+
+  async getEncryptionSecretVersion(): Promise<capVersionResult> {
+    throw this.unimplemented('Not implemented on web.');
+  }
+
+  async generateEncryptionSecret(): Promise<void> {
+    throw this.unimplemented('Not implemented on web.');
+  }
+
+  async rotateEncryptionSecret(): Promise<capRotateSecretResult> {
+    throw this.unimplemented('Not implemented on web.');
+  }
+
+  async recoverEncryptionSecret(): Promise<capRecoverSecretResult> {
     throw this.unimplemented('Not implemented on web.');
   }
 

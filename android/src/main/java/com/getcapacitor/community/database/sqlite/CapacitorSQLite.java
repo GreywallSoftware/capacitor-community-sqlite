@@ -149,7 +149,7 @@ public class CapacitorSQLite {
             // AndroidKeyStore-backed store, replacing the deprecated EncryptedSharedPreferences.
             // On the first launch after the upgrade it is empty, so the previous secret is read
             // from the legacy file (without security-crypto or Tink), checked against the
-            // existing databases, and carried over unchanged. Only then is the legacy file
+            // existing databases, and carried over as version 1. Only then is the legacy file
             // deleted. If that fails, nothing is deleted and the app re-seeds the secret from its
             // own copy of the key with setEncryptionSecret.
             this.sharedPreferences = new KeystoreSecretStore(context, userAuthenticationRequired, VALIDITY_DURATION);
@@ -165,7 +165,7 @@ public class CapacitorSQLite {
 
     /**
      * Carries the upstream 8.1.1 passphrase over from the EncryptedSharedPreferences file into
-     * the new store, unchanged. Runs only while the new store is empty and the legacy
+     * the new store, as VERSION_SEEDED. Runs only while the new store is empty and the legacy
      * file has entries. The value is stored only once it is confirmed to be the real secret:
      * it must open an existing encrypted database, or be the only string in the file when no
      * encrypted database exists. Never deletes anything and never fails the caller: on any
@@ -204,7 +204,7 @@ public class CapacitorSQLite {
                 Log.w(TAG, "legacy secret not migrated: no candidate confirmed (" + candidates.size() + " found)");
                 return;
             }
-            uSecret.storePassphrase(secret);
+            uSecret.storePassphrase(secret, UtilsSecret.VERSION_SEEDED);
             Log.i(TAG, "legacy secret migrated from EncryptedSharedPreferences");
         } catch (Exception e) {
             Log.w(TAG, "legacy secret not migrated, the app will re-seed: " + e.getClass().getSimpleName());
@@ -414,6 +414,160 @@ public class CapacitorSQLite {
                 throw new Exception(e.getMessage());
             }
         } else {
+            throw new Exception("No Encryption set in capacitor.config");
+        }
+    }
+
+    /**
+     * GetEncryptionSecretVersion
+     * 0 = no secret, 1 = caller-supplied (seeded), 2 = random, generated natively.
+     * Throws SECRET_UNREADABLE when a secret is stored but cannot be decrypted.
+     */
+    public Integer getEncryptionSecretVersion() throws Exception {
+        requireEncryption();
+        try {
+            int version = UtilsSecret.getSecretVersion();
+            if (version != UtilsSecret.VERSION_NONE) {
+                // Surfaces an unreadable secret here rather than at the first open.
+                uSecret.getPassphrase();
+            }
+            return version;
+        } catch (Exception e) {
+            throw new Exception(e.getMessage());
+        }
+    }
+
+    /**
+     * GenerateEncryptionSecret
+     * Stores a new random secret (32 bytes from SecureRandom, 64 hex characters) as version 2.
+     * The secret never leaves native code. Refuses when a secret is already stored, and when an
+     * encrypted database exists, since no generated key could open it.
+     */
+    public void generateEncryptionSecret() throws Exception {
+        requireEncryption();
+        try {
+            closeAllConnections();
+            if (UtilsSecret.hasStoredPassphrase()) {
+                throw new Exception("a passphrase has already been set");
+            }
+            for (String dbName : uFile.getListOfFiles(context)) {
+                File file = context.getDatabasePath(dbName);
+                if (uCipher.getDatabaseState(context, file, sharedPreferences, globVar) != UNENCRYPTED) {
+                    throw new Exception("encrypted database " + dbName + " exists: seed its key or delete it first");
+                }
+            }
+            uSecret.setEncryptionSecret(UtilsSecret.generateHexSecret(), UtilsSecret.VERSION_RANDOM);
+            deleteLegacySecretStore();
+        } catch (Exception e) {
+            throw new Exception(e.getMessage());
+        }
+    }
+
+    /**
+     * RotateEncryptionSecret
+     * Replaces the current secret with a new random one (version 2) and rekeys every database
+     * encrypted with the current secret. Crash-safe: the new secret is committed as pending
+     * before the first PRAGMA rekey and promoted only after the last, so an interrupted rotation
+     * is finished by recoverEncryptionSecret. A database the current secret cannot open is left
+     * untouched and reported in "skipped".
+     *
+     * @return { rekeyed: string[], skipped: string[] }
+     */
+    public JSObject rotateEncryptionSecret() throws Exception {
+        requireEncryption();
+        try {
+            closeAllConnections();
+            String current = uSecret.getPassphrase();
+            if (current.isEmpty()) {
+                throw new Exception("Encryption secret has not been set");
+            }
+            if (!uSecret.getPendingPassphrase().isEmpty()) {
+                throw new Exception("a rotation is pending: call recoverEncryptionSecret first");
+            }
+            String next = UtilsSecret.generateHexSecret();
+            uSecret.setPendingPassphrase(next);
+
+            JSArray rekeyed = new JSArray();
+            JSArray skipped = new JSArray();
+            for (String dbName : uFile.getListOfFiles(context)) {
+                File file = context.getDatabasePath(dbName);
+                if (uCipher.opensWith(file, current)) {
+                    uCipher.changePassword(context, file, current, next);
+                    rekeyed.put(dbName);
+                } else {
+                    Log.w(TAG, "rotate: " + dbName + " does not open with the current secret, left as is");
+                    skipped.put(dbName);
+                }
+            }
+            uSecret.promotePendingPassphrase();
+
+            JSObject result = new JSObject();
+            result.put("rekeyed", rekeyed);
+            result.put("skipped", skipped);
+            return result;
+        } catch (Exception e) {
+            throw new Exception(e.getMessage());
+        }
+    }
+
+    /**
+     * RecoverEncryptionSecret
+     * Finishes a rotation interrupted between its first rekey and the promote. Per database:
+     * already on the pending secret → kept; still on the current secret → rekeyed to pending.
+     * If no database opens with the pending secret, the rotation never rekeyed anything and
+     * pending is discarded, keeping the current secret. Safe to call on every launch.
+     *
+     * @return { recovered: boolean, discarded: boolean, skipped: string[] }
+     */
+    public JSObject recoverEncryptionSecret() throws Exception {
+        requireEncryption();
+        try {
+            closeAllConnections();
+            JSObject result = new JSObject();
+            JSArray skipped = new JSArray();
+            result.put("skipped", skipped);
+            String pending = uSecret.getPendingPassphrase();
+            if (pending.isEmpty()) {
+                result.put("recovered", false);
+                result.put("discarded", false);
+                return result;
+            }
+            String current = UtilsSecret.hasStoredPassphrase() ? uSecret.getPassphrase() : "";
+
+            int onPending = 0;
+            ArrayList<File> onCurrent = new ArrayList<>();
+            for (String dbName : uFile.getListOfFiles(context)) {
+                File file = context.getDatabasePath(dbName);
+                if (uCipher.opensWith(file, pending)) {
+                    onPending++;
+                } else if (uCipher.opensWith(file, current)) {
+                    onCurrent.add(file);
+                } else {
+                    Log.w(TAG, "recover: " + dbName + " opens with neither secret, left as is");
+                    skipped.put(dbName);
+                }
+            }
+
+            if (onPending == 0) {
+                uSecret.clearPendingPassphrase();
+                result.put("recovered", false);
+                result.put("discarded", true);
+                return result;
+            }
+            for (File file : onCurrent) {
+                uCipher.changePassword(context, file, current, pending);
+            }
+            uSecret.promotePendingPassphrase();
+            result.put("recovered", true);
+            result.put("discarded", false);
+            return result;
+        } catch (Exception e) {
+            throw new Exception(e.getMessage());
+        }
+    }
+
+    private void requireEncryption() throws Exception {
+        if (!isEncryption) {
             throw new Exception("No Encryption set in capacitor.config");
         }
     }
